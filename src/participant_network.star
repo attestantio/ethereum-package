@@ -737,10 +737,32 @@ def launch_participant_network(
         }
         current_vc_index += 1
 
-    # add vc's in parallel to speed package execution
+    # add vc's in parallel to speed package execution. A passive Vouch, one with no
+    # validators of its own in a Dirk cluster, starts after the rest: under
+    # static-delay the first instance to find no attestation for a duty stays
+    # active for good, so a passive that starts first takes over its cluster.
+    passive_vouch_names = [
+        name
+        for name, info in vc_service_info.items()
+        if info["client_name"] == constants.VC_TYPE.vouch
+        and info["participant"].validator_count == 0
+        and info["cluster_id"] != None
+    ]
     vc_services = shared_utils.add_services_with_force_restart(
-        plan, vc_service_configs, vc_service_info, "vc_force_restart"
+        plan,
+        {k: v for k, v in vc_service_configs.items() if k not in passive_vouch_names},
+        vc_service_info,
+        "vc_force_restart",
     )
+    if passive_vouch_names:
+        vc_services.update(
+            shared_utils.add_services_with_force_restart(
+                plan,
+                {k: vc_service_configs[k] for k in passive_vouch_names},
+                vc_service_info,
+                "vc_force_restart",
+            )
+        )
 
     # Create VC contexts ordered by participant index
     vc_contexts_temp = {}
