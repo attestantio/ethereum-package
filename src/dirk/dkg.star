@@ -2,6 +2,35 @@ constants = import_module("../package_io/constants.star")
 dirk_clusters = import_module("../package_io/dirk_clusters.star")
 dirk_launcher = import_module("./dirk_launcher.star")
 
+# Dirk resolves its peers when the first request reaches them. gRPC also asks
+# for SRV and TXT records, which Docker's DNS forwards to the host's resolver,
+# so on a slow link a peer can take longer to resolve than Dirk's request
+# deadline. The call then fails before anything is committed, so it is retried.
+# Dirk keeps a generation for its process.generation-timeout (70s by default)
+# and refuses a new one for that account until it expires. Every peer that
+# accepts an attempt's Prepare starts a fresh one, so each wait must outlast
+# that timeout or the retries keep tripping over each other.
+DKG_RETRY_ATTEMPTS = 4
+DKG_RETRY_DELAY_SECONDS = 80
+DKG_RETRY_FUNCTION = "\n".join(
+    [
+        "retry() {",
+        "  attempt=1",
+        '  until "$@"; do',
+        '    if [ "$attempt" -ge {0} ]; then'.format(DKG_RETRY_ATTEMPTS),
+        '      echo "  attempt $attempt failed; giving up" >&2',
+        "      return 1",
+        "    fi",
+        '    echo "  attempt $attempt failed; retrying in {0}s" >&2'.format(
+            DKG_RETRY_DELAY_SECONDS
+        ),
+        "    attempt=$((attempt + 1))",
+        "    sleep {0}".format(DKG_RETRY_DELAY_SECONDS),
+        "  done",
+        "}",
+    ]
+)
+
 
 def run_dkg_ceremony(
     plan,
@@ -35,6 +64,8 @@ def run_dkg_ceremony(
     script_lines = [
         "set -e",
         "",
+        DKG_RETRY_FUNCTION,
+        "",
         'echo "Starting DKG ceremony: creating {0} distributed validator account(s)"'.format(
             validator_count
         ),
@@ -45,7 +76,7 @@ def run_dkg_ceremony(
         "",
         "for i in $(seq {0} {1}); do".format(account_start, account_end),
         '  echo "Creating account {0}/$i ..."'.format(wallet_name),
-        "  /app/ethdo account create \\",
+        "  retry /app/ethdo account create \\",
         "    --remote={0}:{1} \\".format(
             first_dirk_service, dirk_launcher.DIRK_GRPC_PORT_NUM
         ),
@@ -66,7 +97,10 @@ def run_dkg_ceremony(
         ),
     ]
 
-    dkg_timeout = "1800s" if validator_count >= 128 else "300s"
+    retry_seconds = (DKG_RETRY_ATTEMPTS - 1) * DKG_RETRY_DELAY_SECONDS
+    dkg_timeout = "{0}s".format(
+        (1800 if validator_count >= 128 else 300) + retry_seconds
+    )
     plan.run_sh(
         name="dkg-ceremony{0}".format(dirk_clusters.artifact_suffix(cluster_id)),
         description="Running DKG ceremony to create {0} distributed validator account(s)".format(
@@ -123,6 +157,8 @@ def extract_dkg_validators_file(
     script_lines = [
         "set -e",
         "",
+        DKG_RETRY_FUNCTION,
+        "",
         'echo "Extracting composite public keys from {0} DKG accounts"'.format(
             validator_count
         ),
@@ -133,7 +169,7 @@ def extract_dkg_validators_file(
         "",
         "for i in $(seq {0} {1}); do".format(account_start, account_end),
         '  echo "Getting account info for {0}/$i ..."'.format(wallet_name),
-        "  INFO=$(/app/ethdo account info \\",
+        "  INFO=$(retry /app/ethdo account info \\",
         "    --remote={0}:{1} \\".format(
             first_dirk_service, dirk_launcher.DIRK_GRPC_PORT_NUM
         ),

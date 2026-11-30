@@ -5,6 +5,8 @@
 - Every Vouch instance sharing a Dirk cluster needs static-delay multi-instance. There are no partial account ranges: with the active instance owning its cluster, a range could only restate it.
 - Vouch validators come from the Dirk DKG. `shared_utils.has_mnemonic_keys` excludes Vouch participants from the keystore generator, the genesis count and `validator-ranges.yaml`; use it wherever mnemonic key indices are counted.
 
+- Dirk dials its peers with gRPC's DNS resolver, which looks up SRV (`_grpclb._tcp.<peer>`) and TXT (`_grpc_config.<peer>`) records one after the other. Docker's DNS forwards both to the host's resolver, so on a slow link a peer takes 15 seconds or more to resolve, longer than Dirk's request deadline, and the first DKG `ethdo account create` failed with `DeadlineExceeded`. The DKG scripts retry each `ethdo` call for that reason, waiting 80 seconds between attempts: Dirk keeps a generation for `process.generation-timeout` (70s by default) and answers `in progress` to a new `Prepare` for that account until it expires. Every peer that accepts an attempt's `Prepare` starts a fresh generation, so retries closer together than the timeout keep failing (2026-11-30: six attempts 20 seconds apart all failed).
+
 ## Strategies
 
 - Vouch ignores unknown `strategies.*` sections, so a misspelled name changes nothing and logs nothing. An unknown `style` falls back to `simple` without a warning. The package checks strategy names and value shapes only.
