@@ -15,7 +15,7 @@ Justification is skipped while `current_epoch <= 1`. Epoch 2 is the first that c
 
 ## Host sleep
 
-A host that sleeps pauses the Docker VM: the chain stops and the clock moves on. In one 23-hour enclave the VM paused 20 times for 3 to 34 minutes. Prysm, Lighthouse and Teku caught up. Lodestar v1.50.0 and Nimbus v26.10.1 fell behind for good (and their ELs, Erigon v3.8.0 and Besu 26.10.0, stopped), and `devnet-health.sh` reported them as diverged. Keep the host awake during a run (for example `caffeinate -i` in another terminal), and do not judge an enclave that paused.
+A host that sleeps pauses the Docker VM: the chain stops and the clock moves on. In one 23-hour enclave the VM paused 20 times for 3 to 34 minutes. Prysm, Lighthouse and Teku caught up. Lodestar v1.50.0 and Nimbus v26.10.1 fell behind for good (and their ELs, Erigon v3.8.0 and Besu 26.10.0, stopped), and `devnet-health.sh` reported them as diverged. Keep the host awake during a run and do not judge an enclave that paused. `caffeinate -dimsu` stops idle sleep only: on 2026-11-30 a laptop on battery slept 52 minutes when its lid closed, 3 minutes after the launch returned, and Lodestar never recovered. Stay on AC power with the lid open. The doctor and `devnet-health.sh` read `pmset -g log` and report any sleep after genesis.
 
 ## Assertoor
 
@@ -25,4 +25,4 @@ A host that sleeps pauses the Docker VM: the chain stops and the clock moves on.
 
 ## Local images
 
-Kurtosis uses locally tagged images without a registry. The arm64 override for amd64-only Vouch and Dirk images is in `.agents/skills/verify-ethereum-package/fixtures/README.md`; the registry workaround for digest-only fixtures is in `.agents/skills/verify-ethereum-package/fixtures/vouch-dirk-certmanager.md`.
+Kurtosis uses locally tagged images without a registry, but contacts the registry for every digest-pinned image even when it is present, so a slow link fails the launch; `localize-images.sh` in the verify skill swaps the args file's pins for local tags. The arm64 override for amd64-only Vouch and Dirk images is in `.agents/skills/verify-ethereum-package/fixtures/README.md`; the registry workaround for digest-only fixtures is in `.agents/skills/verify-ethereum-package/fixtures/vouch-dirk-certmanager.md`.

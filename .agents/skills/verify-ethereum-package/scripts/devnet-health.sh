@@ -48,6 +48,11 @@ sps="$(jq -r .data.SECONDS_PER_SLOT <<<"${spec:-}" 2>/dev/null)"
 spe="$(jq -r .data.SLOTS_PER_EPOCH <<<"${spec:-}" 2>/dev/null)"
 [[ -n "${genesis:-}" && -n "$sps" && -n "$spe" ]] || { echo "no beacon node returned spec and genesis" >&2; exit 2; }
 wall=$(( ($(date +%s) - genesis) / sps ))
+slept="$(host_sleeps_since "$genesis" | head -1)"
+if [[ -n "$slept" ]]; then
+  note "RESULT: PAUSED: the host slept after genesis at $slept, so the Docker VM and the enclave paused and their health cannot be judged"
+  exit 2
+fi
 note "enclave $enclave: ${#CLS[@]} beacon nodes, ${sps}s slots, $spe slots per epoch, wall-clock slot $wall"
 
 # Per-client facts.

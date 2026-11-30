@@ -39,6 +39,13 @@ case "$1" in
   *) exit 1 ;;
 esac
 """
+PMSET = """#!/usr/bin/env bash
+[ "$1 $2" = "-g log" ] || exit 1
+printf '2026-01-01 00:00:00 +0000 Assertions          \tPID 1 Created PreventUserIdleSystemSleep\n'
+for at in ${STUB_SLEEPS:-}; do
+  printf '%s Sleep               \tEntering Sleep state due to Clamshell Sleep\n' "$(date -u -r "$at" '+%Y-%m-%d %H:%M:%S +0000' 2>/dev/null || date -u -d "@$at" '+%Y-%m-%d %H:%M:%S +0000')"
+done
+"""
 
 
 def find_bash():
@@ -159,7 +166,7 @@ class StubEnclave:
         (self.tmp / "ports.txt").write_text("\n".join(ports) + "\n")
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        for name, text in (("kurtosis", KURTOSIS), ("docker", DOCKER)):
+        for name, text in (("kurtosis", KURTOSIS), ("docker", DOCKER), ("pmset", PMSET)):
             (bin_dir / name).write_text(text)
             (bin_dir / name).chmod(0o755)
         self.bin = bin_dir
@@ -194,6 +201,17 @@ class DevnetHealthTest(unittest.TestCase):
         r = self.health(healthy(), epoch=None)
         self.assertEqual(r.returncode, 2)
         self.assertIn("usage", r.stderr)
+
+    def test_host_sleep_after_genesis_means_the_enclave_cannot_be_judged(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": str(int(time.time()) - 60)})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("RESULT: PAUSED", r.stdout)
+
+    def test_host_sleep_before_genesis_is_ignored(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": str(enclave.genesis - 60)})
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "RESULT: HEALTHY"), r.stdout)
 
     def test_run_shorter_than_the_health_epoch_is_incomplete(self):
         self.assertEqual(self.health(healthy(), wall=2 * SPE + 3).returncode, 4)
@@ -381,6 +399,13 @@ class DoctorTest(unittest.TestCase):
         self.assertRegex(out, r"(?m)^WARN fork GLOAS at epoch 2 started at \S+: .*did not cross it live$")
         self.assertNotRegex(out, r"FAIL.*fork")
 
+    def test_host_sleep_after_genesis_fails(self):
+        with StubEnclave(healthy(1)) as enclave:
+            r = enclave.run("doctor.sh", "stub", env={"STUB_SLEEPS": f"{enclave.genesis - 60} {int(time.time()) - 60}"})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertRegex(r.stdout, r"(?m)^FAIL host slept after genesis at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}: ")
+        self.assertEqual(r.stdout.count("host slept"), 1)
+
     def test_a_network_with_no_scheduled_fork_has_no_fork_line(self):
         out = self.doctor_output([Node(fork_epoch="18446744073709551615")], wall=10)
         self.assertNotIn(" fork ", out)
@@ -412,6 +437,53 @@ class ScriptRulesTest(unittest.TestCase):
         self.assertIn("&lt;image-id&gt;", page)
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
         self.assertNotIn("<img", page)
+
+
+
+LOCALIZE_DOCKER = """#!/usr/bin/env bash
+echo "$*" >> "$STUB_DIR/docker.log"
+case "$1" in
+  image) [ "$2" = inspect ] || exit 1
+    ref="${*: -1}"
+    case "$ref" in
+      *missing*) grep -q "pull -q $ref" "$STUB_DIR/docker.log" || exit 1 ;;
+    esac
+    echo "sha256:$(printf %s "$ref" | sed 's/.*@sha256://; s/.*-run-x$/0000/')" ;;
+  pull|tag) ;;
+  *) exit 1 ;;
+esac
+"""
+
+
+@unittest.skipUnless(BASH, "needs bash 4.4+")
+class LocalizeImagesTest(unittest.TestCase):
+    def test_digest_pinned_images_get_local_tags_and_missing_ones_are_pulled(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="localize-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "bin").mkdir()
+        (tmp / "bin/docker").write_text(LOCALIZE_DOCKER)
+        (tmp / "bin/docker").chmod(0o755)
+        (tmp / "run-x").mkdir()
+        (tmp / "run-x/resources.md").write_text("| Kind | ID | Created | State |\n")
+        present, missing = "sigp/lighthouse:v8.3.1@sha256:" + "a" * 64, "org/missing:v1@sha256:" + "b" * 64
+        args = tmp / "args.yaml"
+        args.write_text(f"  cl_image: {present}\n  el_image: {missing}\n  vc_image: {present}\n  other_image: plain:tag\n")
+        env = dict(os.environ, STUB_DIR=str(tmp), VERIFY_EVIDENCE_DIR=str(tmp), PATH=f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        out = tmp / "out.yaml"
+        result = subprocess.run([BASH, str(SCRIPTS / "localize-images.sh"), str(args), "run-x", str(out)],
+                                env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(out.read_text(), "  cl_image: local/lighthouse:v8.3.1-run-x\n  el_image: local/missing:v1-run-x\n"
+                                          "  vc_image: local/lighthouse:v8.3.1-run-x\n  other_image: plain:tag\n")
+        log = (tmp / "docker.log").read_text()
+        self.assertIn(f"pull -q {missing}", log)
+        self.assertNotIn(f"pull -q {present}", log)
+        self.assertIn(f"tag {present} local/lighthouse:v8.3.1-run-x", log)
+        self.assertEqual((tmp / "run-x/resources.md").read_text().count("| image tag | local/"), 2)
+
+    def test_wrong_arguments_exit_2(self):
+        result = subprocess.run([BASH, str(SCRIPTS / "localize-images.sh")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

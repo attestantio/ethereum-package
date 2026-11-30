@@ -40,3 +40,16 @@ el_rpc() {
   curl -fsS -m 10 -X POST -H 'Content-Type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$2\",\"params\":[]}" "$1" 2>/dev/null | jq -r '.result // empty'
 }
+
+# Prints, one per line, each time the host went to sleep after <epoch seconds>, from the macOS
+# power log. A sleeping host pauses the Docker VM, so the enclave paused with it. Prints nothing
+# on a host without pmset.
+host_sleeps_since() {
+  command -v pmset >/dev/null 2>&1 || return 0
+  local day clock zone at
+  pmset -g log | awk '/^[0-9]{4}-[0-9]{2}-[0-9]{2} / && $4 == "Sleep" {print $1, $2, $3}' |
+    while read -r day clock zone; do
+      at="$(date -j -f '%Y-%m-%d %H:%M:%S %z' "$day $clock $zone" +%s 2>/dev/null || date -d "$day $clock $zone" +%s)"
+      if (( at > $1 )); then echo "$day $clock $zone"; fi
+    done
+}
