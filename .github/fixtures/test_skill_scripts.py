@@ -41,12 +41,15 @@ esac
 """
 PMSET = """#!/usr/bin/env bash
 [ "$1 $2" = "-g log" ] || exit 1
-printf '2026-01-01 00:00:00 +0000 Assertions          \tPID 1 Created PreventUserIdleSystemSleep\n'
-for at in ${STUB_SLEEPS:-}; do
-  printf '%s Sleep               \tEntering Sleep state due to Clamshell Sleep\n' "$(date -u -r "$at" '+%Y-%m-%d %H:%M:%S +0000' 2>/dev/null || date -u -d "@$at" '+%Y-%m-%d %H:%M:%S +0000')"
+[ -z "${STUB_PMSET_FAIL:-}" ] || exit 1
+stamp() { TZ="${STUB_TZ:-UTC}" date -r "$1" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || TZ="${STUB_TZ:-UTC}" date -d "@$1" '+%Y-%m-%d %H:%M:%S %z'; }
+printf '2026-01-01 00:00:00 +0000 Assertions          \\tPID 1 Created PreventUserIdleSystemSleep\\n'
+for pair in ${STUB_SLEEPS:-}; do
+  printf '%s Sleep               \\tEntering Sleep state due to Clamshell Sleep\\n' "$(stamp "${pair%%:*}")"
+  printf '%s Wake Requests       \\t[*process=dasd request=SleepService]\\n' "$(stamp "${pair%%:*}")"
+  [ "$pair" = "${pair#*:}" ] || printf '%s Wake                \\tWake from Deep Idle\\n' "$(stamp "${pair#*:}")"
 done
 """
-
 
 def find_bash():
     """A bash the scripts accept (4.4 or newer), or None."""
@@ -204,13 +207,32 @@ class DevnetHealthTest(unittest.TestCase):
 
     def test_host_sleep_after_genesis_means_the_enclave_cannot_be_judged(self):
         with StubEnclave(healthy()) as enclave:
-            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": str(int(time.time()) - 60)})
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": f"{int(time.time()) - 120}:{int(time.time()) - 60}"})
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("RESULT: PAUSED", r.stdout)
 
+    def test_host_sleep_spanning_genesis_means_the_enclave_cannot_be_judged(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": f"{enclave.genesis - 60}:{enclave.genesis + 60}"})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("RESULT: PAUSED", r.stdout)
+
+    def test_host_sleep_logged_with_a_non_utc_offset_is_read(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5",
+                            env={"STUB_SLEEPS": f"{int(time.time()) - 120}:{int(time.time()) - 60}", "STUB_TZ": "Etc/GMT-5"})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertRegex(r.stdout, r"RESULT: PAUSED: the host slept after genesis at \S+ \S+ \+0500")
+
+    def test_an_unreadable_power_log_warns_and_is_not_a_failure(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_PMSET_FAIL": "1"})
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "RESULT: HEALTHY"), r.stdout)
+        self.assertIn("could not read pmset -g log", r.stderr)
+
     def test_host_sleep_before_genesis_is_ignored(self):
         with StubEnclave(healthy()) as enclave:
-            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": str(enclave.genesis - 60)})
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": f"{enclave.genesis - 120}:{enclave.genesis - 60}"})
         self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "RESULT: HEALTHY"), r.stdout)
 
     def test_run_shorter_than_the_health_epoch_is_incomplete(self):
@@ -401,7 +423,7 @@ class DoctorTest(unittest.TestCase):
 
     def test_host_sleep_after_genesis_fails(self):
         with StubEnclave(healthy(1)) as enclave:
-            r = enclave.run("doctor.sh", "stub", env={"STUB_SLEEPS": f"{enclave.genesis - 60} {int(time.time()) - 60}"})
+            r = enclave.run("doctor.sh", "stub", env={"STUB_SLEEPS": f"{enclave.genesis - 120}:{enclave.genesis - 60} {int(time.time()) - 120}:{int(time.time()) - 60}"})
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertRegex(r.stdout, r"(?m)^FAIL host slept after genesis at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}: ")
         self.assertEqual(r.stdout.count("host slept"), 1)
