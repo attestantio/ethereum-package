@@ -75,9 +75,7 @@ def plan_clusters(participants):
         )
 
     for index, participant in enumerate(participants):
-        if participant.vc_type != constants.VC_TYPE.vouch:
-            continue
-        if participant.validator_count != 0:
+        if not is_passive_vouch(participant):
             continue
         cluster_id = participant.dirk_cluster_id
         if cluster_id == None:
@@ -125,3 +123,12 @@ def _check_cluster_id(cluster_id):
                 cluster_id
             )
         )
+
+
+def is_passive_vouch(participant):
+    """A Vouch with no validators of its own, which signs for its Dirk cluster
+    only when the active instance does not."""
+    return (
+        participant.vc_type == constants.VC_TYPE.vouch
+        and participant.validator_count == 0
+    )

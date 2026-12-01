@@ -2,7 +2,7 @@
 
 ## Config
 
-- Under static-delay, an instance that finds no attestation in the pool after its delay becomes active and never checks again; the delays only order instances that are running. In run 20261130h the passive Vouch started 12 seconds before the active one, took over cluster b for good, and the assertion `passive attests less than the active` failed. The package now starts a passive Vouch (no validators of its own, in a Dirk cluster) after the other VCs.
+- Vouch's static-delay (up to at least 1.14.0-alpha.2) latches: an instance that finds no attestation in the pool after its delay becomes active and never checks again. In run 20261130h the passive Vouch was running before the active one, took over cluster b's attestations for good, and the assertion `passive attests less than the active` failed. The package adds a passive Vouch (no validators of its own, in a Dirk cluster) in a second batch after the other VCs, which orders when services are added, not when Vouch is ready, so the race is rarer, not gone. attestantio/vouch#461 removes the latch; drop the second batch once every Vouch image the package pins includes it.
 - Every Vouch instance sharing a Dirk cluster needs static-delay multi-instance. There are no partial account ranges: with the active instance owning its cluster, a range could only restate it.
 - Vouch validators come from the Dirk DKG. `shared_utils.has_mnemonic_keys` excludes Vouch participants from the keystore generator, the genesis count and `validator-ranges.yaml`; use it wherever mnemonic key indices are counted.
 
