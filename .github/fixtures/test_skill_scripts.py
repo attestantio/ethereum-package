@@ -446,45 +446,79 @@ case "$1" in
   image) [ "$2" = inspect ] || exit 1
     ref="${*: -1}"
     case "$ref" in
-      *missing*) grep -q "pull -q $ref" "$STUB_DIR/docker.log" || exit 1 ;;
-    esac
-    echo "sha256:$(printf %s "$ref" | sed 's/.*@sha256://; s/.*-run-x$/0000/')" ;;
-  pull|tag) ;;
+      local/*) grep -qxF "$ref" "$STUB_DIR/tags" 2>/dev/null || exit 1; echo "sha256:local" ;;
+      *missing*) grep -q "pull -q $ref" "$STUB_DIR/docker.log" || exit 1; echo "sha256:${ref##*@sha256:}" ;;
+      *) echo "sha256:${ref##*@sha256:}" ;;
+    esac ;;
+  tag) echo "$3" >> "$STUB_DIR/tags" ;;
+  pull) ;;
   *) exit 1 ;;
 esac
 """
 
+A, B, C = "a" * 64, "b" * 64, "c" * 64
+
 
 @unittest.skipUnless(BASH, "needs bash 4.4+")
 class LocalizeImagesTest(unittest.TestCase):
-    def test_digest_pinned_images_get_local_tags_and_missing_ones_are_pulled(self):
-        tmp = pathlib.Path(tempfile.mkdtemp(prefix="localize-"))
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        (tmp / "bin").mkdir()
-        (tmp / "bin/docker").write_text(LOCALIZE_DOCKER)
-        (tmp / "bin/docker").chmod(0o755)
-        (tmp / "run-x").mkdir()
-        (tmp / "run-x/resources.md").write_text("| Kind | ID | Created | State |\n")
-        present, missing = "sigp/lighthouse:v8.3.1@sha256:" + "a" * 64, "org/missing:v1@sha256:" + "b" * 64
-        args = tmp / "args.yaml"
-        args.write_text(f"  cl_image: {present}\n  el_image: {missing}\n  vc_image: {present}\n  other_image: plain:tag\n")
-        env = dict(os.environ, STUB_DIR=str(tmp), VERIFY_EVIDENCE_DIR=str(tmp), PATH=f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}")
-        out = tmp / "out.yaml"
-        result = subprocess.run([BASH, str(SCRIPTS / "localize-images.sh"), str(args), "run-x", str(out)],
-                                env=env, capture_output=True, text=True, timeout=60)
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="localize-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "bin").mkdir()
+        (self.tmp / "bin/docker").write_text(LOCALIZE_DOCKER)
+        (self.tmp / "bin/docker").chmod(0o755)
+        (self.tmp / "run-x").mkdir()
+        (self.tmp / "run-x/resources.md").write_text("| Kind | ID | Created | State |\n")
+        self.args = self.tmp / "args.yaml"
+
+    def localize(self, text, out="out.yaml", run="run-x"):
+        self.args.write_text(text)
+        env = dict(os.environ, STUB_DIR=str(self.tmp), VERIFY_EVIDENCE_DIR=str(self.tmp), PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        return subprocess.run([BASH, str(SCRIPTS / "localize-images.sh"), str(self.args), run, str(self.tmp / out)],
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def test_image_fields_get_local_tags_and_missing_images_are_pulled(self):
+        present, missing = f"sigp/lighthouse:v8.3.1@sha256:{A}", f"org/missing:v1@sha256:{B}"
+        result = self.localize(f"  cl_image: {present}\n  el_image: '{missing}'\n  vc_image: \"{present}\"  # pinned\n"
+                               f"  other_image: plain:tag\n  note: {present}\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(out.read_text(), "  cl_image: local/lighthouse:v8.3.1-run-x\n  el_image: local/missing:v1-run-x\n"
-                                          "  vc_image: local/lighthouse:v8.3.1-run-x\n  other_image: plain:tag\n")
-        log = (tmp / "docker.log").read_text()
+        lh, ms = f"local/lighthouse:v8.3.1-{A[:12]}-run-x", f"local/missing:v1-{B[:12]}-run-x"
+        self.assertEqual((self.tmp / "out.yaml").read_text(),
+                         f"  cl_image: {lh}\n  el_image: '{ms}'\n  vc_image: \"{lh}\"  # pinned\n  other_image: plain:tag\n  note: {present}\n")
+        log = (self.tmp / "docker.log").read_text()
         self.assertIn(f"pull -q {missing}", log)
         self.assertNotIn(f"pull -q {present}", log)
-        self.assertIn(f"tag {present} local/lighthouse:v8.3.1-run-x", log)
-        self.assertEqual((tmp / "run-x/resources.md").read_text().count("| image tag | local/"), 2)
+        self.assertEqual((self.tmp / "run-x/resources.md").read_text().count("| image tag | local/"), 2)
 
-    def test_wrong_arguments_exit_2(self):
-        result = subprocess.run([BASH, str(SCRIPTS / "localize-images.sh")], capture_output=True, text=True)
+    def test_same_name_and_tag_with_different_digests_get_different_tags(self):
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n  el_image: registry:5000/b/client:v1@sha256:{C}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = (self.tmp / "out.yaml").read_text()
+        self.assertIn(f"local/client:v1-{A[:12]}-run-x", out)
+        self.assertIn(f"local/client:v1-{C[:12]}-run-x", out)
+
+    def test_an_existing_local_tag_is_not_overwritten(self):
+        (self.tmp / "tags").write_text(f"local/client:v1-{A[:12]}-run-x\n")
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("already exists", result.stderr)
+        self.assertNotIn("tag ", (self.tmp / "docker.log").read_text().replace("image inspect", ""))
+
+    def test_a_run_without_resources_md_is_refused(self):
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n", run="run-y")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("resources.md not found", result.stderr)
+
+    def test_writing_over_the_args_file_is_a_usage_error(self):
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n", out="args.yaml")
         self.assertEqual(result.returncode, 2)
+        self.assertIn("usage", result.stderr)
 
+    def test_wrong_arguments_and_a_missing_args_file_print_usage(self):
+        for argv in ([], [str(self.tmp / "absent.yaml"), "run-x", str(self.tmp / "out.yaml")]):
+            result = subprocess.run([BASH, str(SCRIPTS / "localize-images.sh"), *argv], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("usage", result.stderr)
 
 if __name__ == "__main__":
     unittest.main()
