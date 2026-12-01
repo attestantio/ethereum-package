@@ -222,13 +222,13 @@ class DevnetHealthTest(unittest.TestCase):
             r = enclave.run("devnet-health.sh", "stub", "5",
                             env={"STUB_SLEEPS": f"{int(time.time()) - 120}:{int(time.time()) - 60}", "STUB_TZ": "Etc/GMT-5"})
         self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertRegex(r.stdout, r"RESULT: PAUSED: the host slept after genesis at \S+ \S+ \+0500")
+        self.assertRegex(r.stdout, r"RESULT: PAUSED: the host was asleep after genesis, in a sleep that began at \S+ \S+ \+0500")
 
     def test_an_unreadable_power_log_warns_and_is_not_a_failure(self):
         with StubEnclave(healthy()) as enclave:
             r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_PMSET_FAIL": "1"})
         self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "RESULT: HEALTHY"), r.stdout)
-        self.assertIn("could not read pmset -g log", r.stderr)
+        self.assertIn("WARN could not read pmset -g log", r.stdout)
 
     def test_host_sleep_before_genesis_is_ignored(self):
         with StubEnclave(healthy()) as enclave:
@@ -425,8 +425,8 @@ class DoctorTest(unittest.TestCase):
         with StubEnclave(healthy(1)) as enclave:
             r = enclave.run("doctor.sh", "stub", env={"STUB_SLEEPS": f"{enclave.genesis - 120}:{enclave.genesis - 60} {int(time.time()) - 120}:{int(time.time()) - 60}"})
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertRegex(r.stdout, r"(?m)^FAIL host slept after genesis at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}: ")
-        self.assertEqual(r.stdout.count("host slept"), 1)
+        self.assertRegex(r.stdout, r"(?m)^FAIL host was asleep after genesis, in a sleep that began at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}: ")
+        self.assertEqual(r.stdout.count("host was asleep"), 1)
 
     def test_a_network_with_no_scheduled_fork_has_no_fork_line(self):
         out = self.doctor_output([Node(fork_epoch="18446744073709551615")], wall=10)
@@ -460,6 +460,31 @@ class ScriptRulesTest(unittest.TestCase):
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
         self.assertNotIn("<img", page)
 
+
+
+@unittest.skipUnless(BASH, "needs bash 4.4+")
+class HostSleepsTest(unittest.TestCase):
+    """host_sleeps_since against a real macOS power log, with Sleep, DarkWake, Wake and Wake Requests lines."""
+
+    def sleeps_since(self, genesis):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="pmset-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "pmset").write_text(f"#!/usr/bin/env bash\ncat '{ROOT / '.github/fixtures/testdata/pmset-log-20261130.txt'}'\n")
+        (tmp / "pmset").chmod(0o755)
+        result = subprocess.run([BASH, "-c", f'source "{SCRIPTS / "lib.sh"}"; host_sleeps_since "$(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "{genesis}" +%s 2>/dev/null || date -u -d "{genesis}" +%s)"'],
+                                env=dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.splitlines()
+
+    def test_the_lid_closed_sleep_after_genesis_is_reported(self):
+        self.assertEqual(self.sleeps_since("2026-11-30T18:00:28Z")[0], "2026-11-30 18:03:03 +0000")
+
+    def test_a_sleep_ending_in_a_dark_wake_after_genesis_is_reported(self):
+        # Slept at 17:35:27, DarkWake at 17:37:10.
+        self.assertEqual(self.sleeps_since("2026-11-30T17:36:00Z")[0], "2026-11-30 17:35:27 +0000")
+
+    def test_sleeps_that_ended_before_genesis_are_ignored(self):
+        self.assertNotIn("2026-11-30 17:48:46 +0000", self.sleeps_since("2026-11-30T17:51:00Z"))
 
 
 LOCALIZE_DOCKER = """#!/usr/bin/env bash
@@ -518,6 +543,26 @@ class LocalizeImagesTest(unittest.TestCase):
         out = (self.tmp / "out.yaml").read_text()
         self.assertIn(f"local/client:v1-{A[:12]}-run-x", out)
         self.assertIn(f"local/client:v1-{C[:12]}-run-x", out)
+
+    def test_args_without_digest_pins_are_copied_unchanged(self):
+        text = "participants:\n  - cl_image: plain:tag\n"
+        result = self.localize(text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.tmp / "out.yaml").read_text(), text)
+
+    def test_only_the_exact_image_value_is_replaced(self):
+        short, long = f"client:v1@sha256:{A}", f"org/client:v1@sha256:{A}"
+        result = self.localize(f"  cl_image: {long}\n  el_image: {short}  # was {long}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tag = f"local/client:v1-{A[:12]}-run-x"
+        self.assertEqual((self.tmp / "out.yaml").read_text(), f"  cl_image: {tag}\n  el_image: {tag}  # was {long}\n")
+
+    def test_a_tag_is_recorded_before_it_is_created(self):
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.tmp / "docker.log").read_text().splitlines()
+        self.assertNotIn(f"image inspect local/client:v1-{A[:12]}-run-x --format {{{{.Id}}}}", log)
+        self.assertIn(f"local/client:v1-{A[:12]}-run-x", (self.tmp / "run-x/resources.md").read_text())
 
     def test_an_existing_local_tag_is_not_overwritten(self):
         (self.tmp / "tags").write_text(f"local/client:v1-{A[:12]}-run-x\n")

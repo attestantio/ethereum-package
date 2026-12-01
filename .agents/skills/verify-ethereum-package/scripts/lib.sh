@@ -43,15 +43,12 @@ el_rpc() {
 
 # Prints, one per line, when each sleep began whose wake came after <epoch seconds>, from the macOS
 # power log: a sleeping host pauses the Docker VM, so the enclave paused with it. A sleep that began
-# before genesis and ended after it counts too. Prints nothing on a host without pmset, and warns on
-# stderr when the log cannot be read.
+# before genesis and ended after it counts too. Prints nothing on a host without pmset, and returns 3
+# when the log cannot be read.
 host_sleeps_since() {
   command -v pmset >/dev/null 2>&1 || return 0
   local log kind day clock zone at slept="" slept_at=0
-  if ! log="$(pmset -g log 2>/dev/null)"; then
-    echo "WARN could not read pmset -g log; host sleep not checked" >&2
-    return 0
-  fi
+  log="$(pmset -g log 2>/dev/null)" || return 3
   while read -r kind day clock zone; do
     at="$(date -j -f '%Y-%m-%d %H:%M:%S %z' "$day $clock $zone" +%s 2>/dev/null || date -d "$day $clock $zone" +%s)"
     if [[ "$kind" == Sleep ]]; then

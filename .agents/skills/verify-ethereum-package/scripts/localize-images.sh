@@ -32,21 +32,30 @@ for ref in $(image_values "$args" | grep -E '@sha256:[0-9a-f]+$' | sort -u); do
   if [[ "$last" == *:* ]]; then tag="${last##*:}"; base="${last%%:*}"; else tag=latest; base="$last"; fi
   digest="${ref##*@sha256:}"
   local_ref="local/$base:$tag-${digest:0:12}-$run"
+  # Two refs to one image (same name, tag and digest) share the tag this run made.
+  if cut -f2 "$map" | grep -qxF "$local_ref"; then
+    printf '%s\t%s\n' "$ref" "$local_ref" >> "$map"
+    continue
+  fi
   if docker image inspect "$local_ref" >/dev/null 2>&1; then
     echo "$local_ref already exists; pick a new run name" >&2
     exit 1
   fi
   docker image inspect "$ref" >/dev/null 2>&1 || docker pull -q "$ref" >/dev/null
-  docker tag "$ref" "$local_ref"
-  id="$(docker image inspect "$local_ref" --format '{{.Id}}')"
+  id="$(docker image inspect "$ref" --format '{{.Id}}')"
+  # Record the tag before creating it, so a tag never exists without its cleanup record.
   echo "| image tag | $local_ref $id (of $ref) | $(date -u +%FT%TZ) | present |" >> "$resources"
+  docker tag "$ref" "$local_ref"
   printf '%s\t%s\n' "$ref" "$local_ref" >> "$map"
 done
 
-# Replace each mapped value in image fields only, keeping any quotes around it.
-awk -F '\t' 'NR == FNR { to[$1] = $2; next }
+# Replace each image field whose whole value is a mapped ref, keeping any quotes and comment.
+awk -F '\t' -v mapfile="$map" 'FILENAME == mapfile { to[$1] = $2; next }
   /^[[:space:]-]*[A-Za-z0-9_]*image:[[:space:]]/ {
-    for (ref in to) { i = index($0, ref); if (i) { $0 = substr($0, 1, i - 1) to[ref] substr($0, i + length(ref)); break } }
+    v = $0; sub(/^[^:]*image:[[:space:]]*/, "", v); sub(/[[:space:]]+#.*$/, "", v); sub(/[[:space:]]+$/, "", v)
+    gsub(/^["\047]|["\047]$/, "", v)
+    if (v in to) { key = match($0, /image:[[:space:]]*/); start = RSTART + RLENGTH; rest = substr($0, start); i = index(rest, v)
+      $0 = substr($0, 1, start - 1) substr(rest, 1, i - 1) to[v] substr(rest, i + length(v)) }
   }
   { print }' "$map" "$args" > "$out"
 

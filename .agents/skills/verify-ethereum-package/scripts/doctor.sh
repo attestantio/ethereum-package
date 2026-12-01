@@ -53,8 +53,12 @@ done
 # Timing, from the last beacon node that answered. Before genesis the epoch is negative.
 if [[ -n "${timing:-}" ]]; then
   read -r genesis sps spe <<<"$timing"
-  slept="$(host_sleeps_since "$genesis" | head -1)"
-  [[ -z "$slept" ]] || bad "host slept after genesis at $slept: the Docker VM and the enclave paused, so do not judge this enclave"
+  if slept="$(host_sleeps_since "$genesis")"; then
+    slept="$(head -1 <<<"$slept")"
+    [[ -z "$slept" ]] || bad "host was asleep after genesis, in a sleep that began at $slept: the Docker VM and the enclave paused, so do not judge this enclave"
+  else
+    printf 'WARN could not read pmset -g log; host sleep not checked\n'
+  fi
   epoch_s=$(( sps * spe ))
   at() { date -u -r "$1" +%FT%TZ 2>/dev/null || date -u -d "@$1" +%FT%TZ; }
   printf 'INFO genesis %s, %ss slots, %ss epochs, wall-clock epoch %s\n' "$(at "$genesis")" "$sps" "$epoch_s" $(( ($(date +%s) - genesis) / epoch_s ))
