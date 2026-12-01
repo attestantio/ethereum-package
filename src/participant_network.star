@@ -737,10 +737,32 @@ def launch_participant_network(
         }
         current_vc_index += 1
 
-    # add vc's in parallel to speed package execution
+    # add vc's in parallel to speed package execution. Passive Vouch instances are
+    # added in a second batch: Vouch's static-delay latches the first instance
+    # that finds no attestation for a duty as active, so a passive running before
+    # its active instance can take over the cluster. This orders when services
+    # are added, not when Vouch is ready. Remove it once every pinned Vouch image
+    # includes attestantio/vouch#461, which removes the latch.
+    passive_vouch_names = [
+        name
+        for name, info in vc_service_info.items()
+        if dirk_clusters.is_passive_vouch(info["participant"])
+    ]
     vc_services = shared_utils.add_services_with_force_restart(
-        plan, vc_service_configs, vc_service_info, "vc_force_restart"
+        plan,
+        {k: v for k, v in vc_service_configs.items() if k not in passive_vouch_names},
+        vc_service_info,
+        "vc_force_restart",
     )
+    if passive_vouch_names:
+        vc_services.update(
+            shared_utils.add_services_with_force_restart(
+                plan,
+                {k: vc_service_configs[k] for k in passive_vouch_names},
+                vc_service_info,
+                "vc_force_restart",
+            )
+        )
 
     # Create VC contexts ordered by participant index
     vc_contexts_temp = {}

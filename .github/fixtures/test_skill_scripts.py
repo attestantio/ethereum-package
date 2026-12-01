@@ -39,7 +39,17 @@ case "$1" in
   *) exit 1 ;;
 esac
 """
-
+PMSET = """#!/usr/bin/env bash
+[ "$1 $2" = "-g log" ] || exit 1
+[ -z "${STUB_PMSET_FAIL:-}" ] || exit 1
+stamp() { TZ="${STUB_TZ:-UTC}" date -r "$1" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || TZ="${STUB_TZ:-UTC}" date -d "@$1" '+%Y-%m-%d %H:%M:%S %z'; }
+printf '2026-01-01 00:00:00 +0000 Assertions          \\tPID 1 Created PreventUserIdleSystemSleep\\n'
+for pair in ${STUB_SLEEPS:-}; do
+  printf '%s Sleep               \\tEntering Sleep state due to Clamshell Sleep\\n' "$(stamp "${pair%%:*}")"
+  printf '%s Wake Requests       \\t[*process=dasd request=SleepService]\\n' "$(stamp "${pair%%:*}")"
+  [ "$pair" = "${pair#*:}" ] || printf '%s Wake                \\tWake from Deep Idle\\n' "$(stamp "${pair#*:}")"
+done
+"""
 
 def find_bash():
     """A bash the scripts accept (4.4 or newer), or None."""
@@ -159,7 +169,7 @@ class StubEnclave:
         (self.tmp / "ports.txt").write_text("\n".join(ports) + "\n")
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        for name, text in (("kurtosis", KURTOSIS), ("docker", DOCKER)):
+        for name, text in (("kurtosis", KURTOSIS), ("docker", DOCKER), ("pmset", PMSET)):
             (bin_dir / name).write_text(text)
             (bin_dir / name).chmod(0o755)
         self.bin = bin_dir
@@ -194,6 +204,36 @@ class DevnetHealthTest(unittest.TestCase):
         r = self.health(healthy(), epoch=None)
         self.assertEqual(r.returncode, 2)
         self.assertIn("usage", r.stderr)
+
+    def test_host_sleep_after_genesis_means_the_enclave_cannot_be_judged(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": f"{int(time.time()) - 120}:{int(time.time()) - 60}"})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("RESULT: PAUSED", r.stdout)
+
+    def test_host_sleep_spanning_genesis_means_the_enclave_cannot_be_judged(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": f"{enclave.genesis - 60}:{enclave.genesis + 60}"})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("RESULT: PAUSED", r.stdout)
+
+    def test_host_sleep_logged_with_a_non_utc_offset_is_read(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5",
+                            env={"STUB_SLEEPS": f"{int(time.time()) - 120}:{int(time.time()) - 60}", "STUB_TZ": "Etc/GMT-5"})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertRegex(r.stdout, r"RESULT: PAUSED: the host was asleep after genesis, in a sleep that began at \S+ \S+ \+0500")
+
+    def test_an_unreadable_power_log_warns_and_is_not_a_failure(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_PMSET_FAIL": "1"})
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "RESULT: HEALTHY"), r.stdout)
+        self.assertIn("WARN could not read pmset -g log", r.stdout)
+
+    def test_host_sleep_before_genesis_is_ignored(self):
+        with StubEnclave(healthy()) as enclave:
+            r = enclave.run("devnet-health.sh", "stub", "5", env={"STUB_SLEEPS": f"{enclave.genesis - 120}:{enclave.genesis - 60}"})
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "RESULT: HEALTHY"), r.stdout)
 
     def test_run_shorter_than_the_health_epoch_is_incomplete(self):
         self.assertEqual(self.health(healthy(), wall=2 * SPE + 3).returncode, 4)
@@ -381,6 +421,13 @@ class DoctorTest(unittest.TestCase):
         self.assertRegex(out, r"(?m)^WARN fork GLOAS at epoch 2 started at \S+: .*did not cross it live$")
         self.assertNotRegex(out, r"FAIL.*fork")
 
+    def test_host_sleep_after_genesis_fails(self):
+        with StubEnclave(healthy(1)) as enclave:
+            r = enclave.run("doctor.sh", "stub", env={"STUB_SLEEPS": f"{enclave.genesis - 120}:{enclave.genesis - 60} {int(time.time()) - 120}:{int(time.time()) - 60}"})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertRegex(r.stdout, r"(?m)^FAIL host was asleep after genesis, in a sleep that began at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}: ")
+        self.assertEqual(r.stdout.count("host was asleep"), 1)
+
     def test_a_network_with_no_scheduled_fork_has_no_fork_line(self):
         out = self.doctor_output([Node(fork_epoch="18446744073709551615")], wall=10)
         self.assertNotIn(" fork ", out)
@@ -413,6 +460,132 @@ class ScriptRulesTest(unittest.TestCase):
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
         self.assertNotIn("<img", page)
 
+
+
+@unittest.skipUnless(BASH, "needs bash 4.4+")
+class HostSleepsTest(unittest.TestCase):
+    """host_sleeps_since against a real macOS power log, with Sleep, DarkWake, Wake and Wake Requests lines."""
+
+    def sleeps_since(self, genesis):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="pmset-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "pmset").write_text(f"#!/usr/bin/env bash\ncat '{ROOT / '.github/fixtures/testdata/pmset-log-20261130.txt'}'\n")
+        (tmp / "pmset").chmod(0o755)
+        result = subprocess.run([BASH, "-c", f'source "{SCRIPTS / "lib.sh"}"; host_sleeps_since "$(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "{genesis}" +%s 2>/dev/null || date -u -d "{genesis}" +%s)"'],
+                                env=dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.splitlines()
+
+    def test_the_lid_closed_sleep_after_genesis_is_reported(self):
+        self.assertEqual(self.sleeps_since("2026-11-30T18:00:28Z")[0], "2026-11-30 18:03:03 +0000")
+
+    def test_a_sleep_ending_in_a_dark_wake_after_genesis_is_reported(self):
+        # Slept at 17:35:27, DarkWake at 17:37:10.
+        self.assertEqual(self.sleeps_since("2026-11-30T17:36:00Z")[0], "2026-11-30 17:35:27 +0000")
+
+    def test_sleeps_that_ended_before_genesis_are_ignored(self):
+        self.assertNotIn("2026-11-30 17:48:46 +0000", self.sleeps_since("2026-11-30T17:51:00Z"))
+
+
+LOCALIZE_DOCKER = """#!/usr/bin/env bash
+echo "$*" >> "$STUB_DIR/docker.log"
+case "$1" in
+  image) [ "$2" = inspect ] || exit 1
+    ref="${*: -1}"
+    case "$ref" in
+      local/*) grep -qxF "$ref" "$STUB_DIR/tags" 2>/dev/null || exit 1; echo "sha256:local" ;;
+      *missing*) grep -q "pull -q $ref" "$STUB_DIR/docker.log" || exit 1; echo "sha256:${ref##*@sha256:}" ;;
+      *) echo "sha256:${ref##*@sha256:}" ;;
+    esac ;;
+  tag) echo "$3" >> "$STUB_DIR/tags" ;;
+  pull) ;;
+  *) exit 1 ;;
+esac
+"""
+
+A, B, C = "a" * 64, "b" * 64, "c" * 64
+
+
+@unittest.skipUnless(BASH, "needs bash 4.4+")
+class LocalizeImagesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="localize-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "bin").mkdir()
+        (self.tmp / "bin/docker").write_text(LOCALIZE_DOCKER)
+        (self.tmp / "bin/docker").chmod(0o755)
+        (self.tmp / "run-x").mkdir()
+        (self.tmp / "run-x/resources.md").write_text("| Kind | ID | Created | State |\n")
+        self.args = self.tmp / "args.yaml"
+
+    def localize(self, text, out="out.yaml", run="run-x"):
+        self.args.write_text(text)
+        env = dict(os.environ, STUB_DIR=str(self.tmp), VERIFY_EVIDENCE_DIR=str(self.tmp), PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        return subprocess.run([BASH, str(SCRIPTS / "localize-images.sh"), str(self.args), run, str(self.tmp / out)],
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def test_image_fields_get_local_tags_and_missing_images_are_pulled(self):
+        present, missing = f"sigp/lighthouse:v8.3.1@sha256:{A}", f"org/missing:v1@sha256:{B}"
+        result = self.localize(f"  cl_image: {present}\n  el_image: '{missing}'\n  vc_image: \"{present}\"  # pinned\n"
+                               f"  other_image: plain:tag\n  note: {present}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lh, ms = f"local/lighthouse:v8.3.1-{A[:12]}-run-x", f"local/missing:v1-{B[:12]}-run-x"
+        self.assertEqual((self.tmp / "out.yaml").read_text(),
+                         f"  cl_image: {lh}\n  el_image: '{ms}'\n  vc_image: \"{lh}\"  # pinned\n  other_image: plain:tag\n  note: {present}\n")
+        log = (self.tmp / "docker.log").read_text()
+        self.assertIn(f"pull -q {missing}", log)
+        self.assertNotIn(f"pull -q {present}", log)
+        self.assertEqual((self.tmp / "run-x/resources.md").read_text().count("| image tag | local/"), 2)
+
+    def test_same_name_and_tag_with_different_digests_get_different_tags(self):
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n  el_image: registry:5000/b/client:v1@sha256:{C}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = (self.tmp / "out.yaml").read_text()
+        self.assertIn(f"local/client:v1-{A[:12]}-run-x", out)
+        self.assertIn(f"local/client:v1-{C[:12]}-run-x", out)
+
+    def test_args_without_digest_pins_are_copied_unchanged(self):
+        text = "participants:\n  - cl_image: plain:tag\n"
+        result = self.localize(text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.tmp / "out.yaml").read_text(), text)
+
+    def test_only_the_exact_image_value_is_replaced(self):
+        short, long = f"client:v1@sha256:{A}", f"org/client:v1@sha256:{A}"
+        result = self.localize(f"  cl_image: {long}\n  el_image: {short}  # was {long}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tag = f"local/client:v1-{A[:12]}-run-x"
+        self.assertEqual((self.tmp / "out.yaml").read_text(), f"  cl_image: {tag}\n  el_image: {tag}  # was {long}\n")
+
+    def test_a_tag_is_recorded_before_it_is_created(self):
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.tmp / "docker.log").read_text().splitlines()
+        self.assertNotIn(f"image inspect local/client:v1-{A[:12]}-run-x --format {{{{.Id}}}}", log)
+        self.assertIn(f"local/client:v1-{A[:12]}-run-x", (self.tmp / "run-x/resources.md").read_text())
+
+    def test_an_existing_local_tag_is_not_overwritten(self):
+        (self.tmp / "tags").write_text(f"local/client:v1-{A[:12]}-run-x\n")
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("already exists", result.stderr)
+        self.assertNotIn("tag ", (self.tmp / "docker.log").read_text().replace("image inspect", ""))
+
+    def test_a_run_without_resources_md_is_refused(self):
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n", run="run-y")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("resources.md not found", result.stderr)
+
+    def test_writing_over_the_args_file_is_a_usage_error(self):
+        result = self.localize(f"  cl_image: a/client:v1@sha256:{A}\n", out="args.yaml")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage", result.stderr)
+
+    def test_wrong_arguments_and_a_missing_args_file_print_usage(self):
+        for argv in ([], [str(self.tmp / "absent.yaml"), "run-x", str(self.tmp / "out.yaml")]):
+            result = subprocess.run([BASH, str(SCRIPTS / "localize-images.sh"), *argv], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("usage", result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,9 @@ constants = import_module("../package_io/constants.star")
 certs = import_module("./certs.star")
 
 DIRK_GRPC_PORT_NUM = 8881
+# How long Dirk keeps a key generation open, and refuses a new one for the same
+# account. The DKG retries in dkg.star are sized from it.
+DIRK_GENERATION_TIMEOUT_SECONDS = 120
 DIRK_GRPC_PORT_ID = "grpc"
 DIRK_METRICS_PORT_NUM = 8181
 DIRK_METRICS_PORT_ID = "metrics"
@@ -45,7 +48,7 @@ peers:
 {{ .PeerEntries }}
 process:
   generation-passphrase: secret
-  generation-timeout: 120s
+  generation-timeout: {{ .GenerationTimeout }}s
 unlocker:
   wallet-passphrases:
     - secret
@@ -119,6 +122,7 @@ def launch_dirk_cluster(
             "TracingConfig": tracing_config,
             "GrpcPort": DIRK_GRPC_PORT_NUM,
             "MetricsPort": DIRK_METRICS_PORT_NUM,
+            "GenerationTimeout": DIRK_GENERATION_TIMEOUT_SECONDS,
         }
         config_artifact = plan.render_templates(
             {

@@ -2,8 +2,11 @@
 
 ## Config
 
+- Vouch's static-delay (up to at least 1.14.0-alpha.2) latches: an instance that finds no attestation in the pool after its delay becomes active and never checks again. In run 20261130h the passive Vouch was running before the active one, took over cluster b's attestations for good, and the assertion `passive attests less than the active` failed. The package adds a passive Vouch (no validators of its own, in a Dirk cluster) in a second batch after the other VCs, which orders when services are added, not when Vouch is ready, so the race is rarer, not gone. attestantio/vouch#461 removes the latch; drop the second batch once every Vouch image the package pins includes it.
 - Every Vouch instance sharing a Dirk cluster needs static-delay multi-instance. There are no partial account ranges: with the active instance owning its cluster, a range could only restate it.
 - Vouch validators come from the Dirk DKG. `shared_utils.has_mnemonic_keys` excludes Vouch participants from the keystore generator, the genesis count and `validator-ranges.yaml`; use it wherever mnemonic key indices are counted.
+
+- Dirk dials its peers when the first DKG request reaches it, one after another, with gRPC's DNS resolver, which also looks up SRV (`_grpclb._tcp.<peer>`) and TXT (`_grpc_config.<peer>`) records. Docker's DNS forwards those to the host's resolver, so on a slow link a peer took about 16 seconds to resolve, and the first `ethdo account create` ran out of ethdo's own 30-second timeout with `DeadlineExceeded`. The DKG scripts now give `account create` a timeout just under Dirk's `process.generation-timeout` (120s in this package, `DIRK_GENERATION_TIMEOUT_SECONDS`) and keep three retries for the whole ceremony, each after a wait 10 seconds longer than that timeout. A failed attempt leaves a generation open on every peer that accepted its `Prepare`, and Dirk answers `in progress` for that account until it expires, so closer retries keep failing (2026-11-30: retries 10 and 20 seconds apart all failed). A deadline during commit can leave shares on the peers that committed; the retry then fails as a duplicate, so start a fresh enclave.
 
 ## Strategies
 

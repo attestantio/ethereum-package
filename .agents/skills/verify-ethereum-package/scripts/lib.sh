@@ -40,3 +40,24 @@ el_rpc() {
   curl -fsS -m 10 -X POST -H 'Content-Type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$2\",\"params\":[]}" "$1" 2>/dev/null | jq -r '.result // empty'
 }
+
+# Prints, one per line, when each sleep began whose wake came after <epoch seconds>, from the macOS
+# power log: a sleeping host pauses the Docker VM, so the enclave paused with it. A sleep that began
+# before genesis and ended after it counts too. Prints nothing on a host without pmset, and returns 3
+# when the log cannot be read.
+host_sleeps_since() {
+  command -v pmset >/dev/null 2>&1 || return 0
+  local log kind day clock zone at slept="" slept_at=0
+  log="$(pmset -g log 2>/dev/null)" || return 3
+  while read -r kind day clock zone; do
+    at="$(date -j -f '%Y-%m-%d %H:%M:%S %z' "$day $clock $zone" +%s 2>/dev/null || date -d "$day $clock $zone" +%s)"
+    if [[ "$kind" == Sleep ]]; then
+      slept="$day $clock $zone" slept_at="$at"
+    elif [[ -n "$slept" ]]; then
+      if (( at > $1 )); then echo "$slept"; fi
+      slept=""
+    fi
+  done < <(awk '/^[0-9]{4}-[0-9]{2}-[0-9]{2} / && ($4 == "Sleep" || $4 == "DarkWake" || ($4 == "Wake" && $5 != "Requests")) {print $4, $1, $2, $3}' <<<"$log")
+  # A sleep with no wake logged after it counts only if it began after genesis.
+  if [[ -n "$slept" ]] && (( slept_at > $1 )); then echo "$slept"; fi
+}
