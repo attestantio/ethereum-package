@@ -2,34 +2,52 @@ constants = import_module("../package_io/constants.star")
 dirk_clusters = import_module("../package_io/dirk_clusters.star")
 dirk_launcher = import_module("./dirk_launcher.star")
 
-# Dirk resolves its peers when the first request reaches them. gRPC also asks
-# for SRV and TXT records, which Docker's DNS forwards to the host's resolver,
-# so on a slow link a peer can take longer to resolve than Dirk's request
-# deadline. The call then fails before anything is committed, so it is retried.
-# Dirk keeps a generation for its process.generation-timeout (70s by default)
-# and refuses a new one for that account until it expires. Every peer that
-# accepts an attempt's Prepare starts a fresh one, so each wait must outlast
-# that timeout or the retries keep tripping over each other.
-DKG_RETRY_ATTEMPTS = 4
-DKG_RETRY_DELAY_SECONDS = 80
-DKG_RETRY_FUNCTION = "\n".join(
-    [
-        "retry() {",
-        "  attempt=1",
-        '  until "$@"; do',
-        '    if [ "$attempt" -ge {0} ]; then'.format(DKG_RETRY_ATTEMPTS),
-        '      echo "  attempt $attempt failed; giving up" >&2',
-        "      return 1",
-        "    fi",
-        '    echo "  attempt $attempt failed; retrying in {0}s" >&2'.format(
-            DKG_RETRY_DELAY_SECONDS
-        ),
-        "    attempt=$((attempt + 1))",
-        "    sleep {0}".format(DKG_RETRY_DELAY_SECONDS),
-        "  done",
-        "}",
-    ]
-)
+# Dirk dials its peers when the first DKG request reaches it, one after another.
+# gRPC also asks for SRV and TXT records, which Docker's DNS forwards to the
+# host's resolver, so on a slow link each first dial can take many seconds and
+# the first ethdo call can run out of time. ethdo's timeout is raised to just
+# under Dirk's generation timeout, so the first attempt can absorb those dials
+# without a generation expiring mid-attempt.
+#
+# A failed attempt can leave a generation open on every peer that accepted its
+# Prepare, and Dirk refuses a new one for that account until it expires, so a
+# retry waits out the generation timeout. If the deadline hits during commit,
+# peers that stored a share reject the retry as a duplicate, so the ceremony
+# fails rather than carry on with mismatched shares.
+#
+# Slow dials happen once per Dirk process, so the retries are one budget for
+# the whole script, not a count per account.
+DKG_ETHDO_TIMEOUT_SECONDS = dirk_launcher.DIRK_GENERATION_TIMEOUT_SECONDS - 10
+DKG_CREATE_RETRY_DELAY_SECONDS = dirk_launcher.DIRK_GENERATION_TIMEOUT_SECONDS + 10
+# Listing accounts takes no generation lock, so lookups retry quickly.
+DKG_INFO_RETRY_DELAY_SECONDS = 10
+# ethdo's own default timeout, which account info keeps.
+ETHDO_DEFAULT_TIMEOUT_SECONDS = 30
+DKG_RETRIES = 3
+
+
+def _retry_function(delay_seconds):
+    """Shell `retry <cmd>...`: runs the command until it succeeds, sharing
+    DKG_RETRIES retries across every call in the script. Call it in the main
+    shell, not in a command substitution, or the budget resets."""
+    return "\n".join(
+        [
+            "retries_left={0}".format(DKG_RETRIES),
+            "retry() {",
+            '  until "$@"; do',
+            '    if [ "$retries_left" -le 0 ]; then',
+            '      echo "  failed; no retries left" >&2',
+            "      return 1",
+            "    fi",
+            "    retries_left=$((retries_left - 1))",
+            '    echo "  failed; retrying in {0}s, $retries_left retries left after this" >&2'.format(
+                delay_seconds
+            ),
+            "    sleep {0}".format(delay_seconds),
+            "  done",
+            "}",
+        ]
+    )
 
 
 def run_dkg_ceremony(
@@ -64,7 +82,7 @@ def run_dkg_ceremony(
     script_lines = [
         "set -e",
         "",
-        DKG_RETRY_FUNCTION,
+        _retry_function(DKG_CREATE_RETRY_DELAY_SECONDS),
         "",
         'echo "Starting DKG ceremony: creating {0} distributed validator account(s)"'.format(
             validator_count
@@ -77,6 +95,7 @@ def run_dkg_ceremony(
         "for i in $(seq {0} {1}); do".format(account_start, account_end),
         '  echo "Creating account {0}/$i ..."'.format(wallet_name),
         "  retry /app/ethdo account create \\",
+        "    --timeout={0}s \\".format(DKG_ETHDO_TIMEOUT_SECONDS),
         "    --remote={0}:{1} \\".format(
             first_dirk_service, dirk_launcher.DIRK_GRPC_PORT_NUM
         ),
@@ -97,7 +116,10 @@ def run_dkg_ceremony(
         ),
     ]
 
-    retry_seconds = (DKG_RETRY_ATTEMPTS - 1) * DKG_RETRY_DELAY_SECONDS
+    # A failed attempt runs up to its timeout before the retry's wait starts.
+    retry_seconds = DKG_RETRIES * (
+        DKG_ETHDO_TIMEOUT_SECONDS + DKG_CREATE_RETRY_DELAY_SECONDS
+    )
     dkg_timeout = "{0}s".format(
         (1800 if validator_count >= 128 else 300) + retry_seconds
     )
@@ -157,7 +179,7 @@ def extract_dkg_validators_file(
     script_lines = [
         "set -e",
         "",
-        DKG_RETRY_FUNCTION,
+        _retry_function(DKG_INFO_RETRY_DELAY_SECONDS),
         "",
         'echo "Extracting composite public keys from {0} DKG accounts"'.format(
             validator_count
@@ -169,7 +191,7 @@ def extract_dkg_validators_file(
         "",
         "for i in $(seq {0} {1}); do".format(account_start, account_end),
         '  echo "Getting account info for {0}/$i ..."'.format(wallet_name),
-        "  INFO=$(retry /app/ethdo account info \\",
+        "  retry /app/ethdo account info \\",
         "    --remote={0}:{1} \\".format(
             first_dirk_service, dirk_launcher.DIRK_GRPC_PORT_NUM
         ),
@@ -177,7 +199,8 @@ def extract_dkg_validators_file(
         "    --client-cert=/certs/ethdo.crt \\",
         "    --client-key=/certs/ethdo.key \\",
         "    --account={0}/$i \\".format(wallet_name),
-        '    --verbose 2>&1) || { echo "ERROR: failed to get info for account $i"; echo "$INFO"; exit 1; }',
+        '    --verbose > /tmp/info 2>&1 || { echo "ERROR: failed to get info for account $i"; cat /tmp/info; exit 1; }',
+        "  INFO=$(cat /tmp/info)",
         "",
         "  # Try composite public key first (distributed accounts), fall back to public key",
         '  PUBKEY=$(echo "$INFO" | grep "Composite public key:" | sed "s/Composite public key: //")',
@@ -221,7 +244,11 @@ def extract_dkg_validators_file(
                 ),
             ),
         ],
-        wait="300s",
+        wait="{0}s".format(
+            300
+            + DKG_RETRIES
+            * (ETHDO_DEFAULT_TIMEOUT_SECONDS + DKG_INFO_RETRY_DELAY_SECONDS)
+        ),
     )
 
     return result.files_artifacts[0]
