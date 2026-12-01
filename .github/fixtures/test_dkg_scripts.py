@@ -100,6 +100,8 @@ class DkgScriptsTest(unittest.TestCase):
         calls, launcher = render()
         timeout = launcher["DIRK_GENERATION_TIMEOUT_SECONDS"]
         self.assertIn("generation-timeout: {{ .GenerationTimeout }}s", launcher["DIRK_CONFIG_TEMPLATE"])
+        # The template data binds the placeholder to the constant the retries use.
+        self.assertIn('"GenerationTimeout": DIRK_GENERATION_TIMEOUT_SECONDS', (ROOT / "src/dirk/dirk_launcher.star").read_text())
         script = calls["dkg-ceremony-a"]["run"]
         ethdo_timeout = int(re.search(r"--timeout=(\d+)s", script).group(1))
         delay = int(re.search(r"sleep (\d+)", script).group(1))

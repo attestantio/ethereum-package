@@ -126,8 +126,8 @@ def _check_cluster_id(cluster_id):
 
 
 def is_passive_vouch(participant):
-    """A Vouch with no validators of its own, which signs for its Dirk cluster
-    only when the active instance does not."""
+    """A Vouch with no validators of its own, which joins an existing Dirk
+    cluster as a standby for that cluster's active Vouch."""
     return (
         participant.vc_type == constants.VC_TYPE.vouch
         and participant.validator_count == 0
